@@ -1,255 +1,208 @@
 /*
- * Tiny Tapeout VGA design: a diagonal colour ramp that scrolls one step per
- * frame, a white playfield, and a falling block that locks into a 10 x 20 cell
- * grid inside the well.
+ * Tetris attempt, 1x1 version.  Same game and picture as the 1x2 design.
  *
- *   ui_in[0]  move the block left
- *   ui_in[1]  move the block right
- *   ui_in[2]  drop the block faster
- *   ui_in[7]  invert the colours
+ * The 10 x 20 grid is a 20-stage shift register of 10-bit rows that rotates in
+ * step with the raster, so only the row at the head of the chain is ever read.
+ * This replaces the 200:1 random-access reads, the per-cell write decode, and
+ * the per-row shift muxes.  Cell coordinates come from counters, not dividers.
  *
- * uo_out is the TinyVGA PMOD: { hsync, B[0], G[0], R[0], vsync, B[1], G[1], R[1] }.
+ *   displayed lines 240..439  one rotation every 10 lines (20 = back home)
+ *   end of line 480           one 20-clock rotation that locks / clears / wipes
  *
- * hvsync_generator lives in its own file (src/hvsync_generator.v); this flow
- * requires one module per file with the filename matching the module name.
- *
- * TIMING NOTE.  The cell index of the pixel being drawn used to be derived
- * combinationally from hpos and then used to read the 200:1 grid, so the divide
- * and the read sat in series on the path from hpos to uo_out.  The index is now
- * computed one pixel ahead and registered (gcol_q / grow_q).  hpos advances by
- * exactly one per clock, so the registered value is still the index of the
- * *current* pixel: the picture is bit-identical, but the divide and the grid
- * read now occupy separate clock periods.
+ * GAME_FIX = 1 stops blocks entering settled cells and always respawns in column 5.
+ * GAME_FIX = 0 reproduces the 1x2 design's behaviour (for equivalence checks).
  */
-
 `default_nettype none
 
-module tt_um_trynnagetmyxboxback_tetris_attempt (
-    input  wire [7:0] ui_in,    // Dedicated inputs
-    output wire [7:0] uo_out,   // Dedicated outputs
-    input  wire [7:0] uio_in,   // IOs: input path
-    output wire [7:0] uio_out,  // IOs: output path
-    output wire [7:0] uio_oe,   // IOs: enable path (active high: 0 = input, 1 = output)
-    input  wire       ena,      // Always 1 when the design is powered
-    input  wire       clk,      // Pixel clock
-    input  wire       rst_n     // Reset, active low
+module tt_um_trynnagetmyxboxback_tetris_attempt #(parameter GAME_FIX = 1) (
+    input  wire [7:0] ui_in,
+    output wire [7:0] uo_out,
+    input  wire [7:0] uio_in,
+    output wire [7:0] uio_out,
+    output wire [7:0] uio_oe,
+    input  wire       ena,
+    input  wire       clk,
+    input  wire       rst_n
 );
-    wire move_left     = ui_in[0];
-    wire move_right    = ui_in[1];
-    wire move_downfast = ui_in[2];
+    // two-flop synchronisers on the buttons
+    reg [2:0] btn_m, btn;
+    always @(posedge clk) begin
+        btn_m <= ui_in[2:0];
+        btn   <= btn_m;
+    end
+    wire move_left     = btn[0];
+    wire move_right    = btn[1];
+    wire move_downfast = btn[2];
 
-    wire       hsync;
-    wire       vsync;
-    wire       video_active;
-    wire [9:0] pix_x;
-    wire [9:0] pix_y;
-
+    wire       hsync, vsync, video_active;
+    wire [9:0] pix_x, pix_y;
     hvsync_generator hvsync_gen (
-        .clk(clk),
-        .reset(~rst_n),
-        .hsync(hsync),
-        .vsync(vsync),
-        .display_on(video_active),
-        .hpos(pix_x),
-        .vpos(pix_y)
+        .clk(clk), .reset(~rst_n), .hsync(hsync), .vsync(vsync),
+        .display_on(video_active), .hpos(pix_x), .vpos(pix_y)
     );
+    // decoded one pixel early and registered: line_end is high while pix_x == 799
+    wire pre_end = (pix_x == 10'd798);
+    reg  line_end;
+    always @(posedge clk) line_end <= pre_end & rst_n;
 
-    // counts frames. one step each time vsync starts.
     reg       vsync_q;
     reg [7:0] frame;
     wire frame_tick = vsync_q & ~vsync;
     always @(posedge clk) begin
         vsync_q <= vsync;
-        if (~rst_n)                 frame <= 8'd0;
-        else if (vsync_q & ~vsync)  frame <= frame + 8'd1;
+        if (~rst_n)          frame <= 8'd0;
+        else if (frame_tick) frame <= frame + 8'd1;
     end
 
-    // A diagonal ramp that moves with the frame count, cut into four levels per channel.
-    wire [7:0] ramp = pix_x[7:0] + pix_y[7:0] + frame;
-    wire [5:0] rgb  = {ramp[7:6], ramp[5:4], ~ramp[7:6]} ^ {6{ui_in[7]}};
+// ------------------------------------------------------- raster cell counters
+    reg       in_col;               // pixel is inside the 10 columns
+    reg [3:0] xsub, gcol;
+    always @(posedge clk) begin
+        if (~rst_n) begin
+            in_col <= 1'b0; xsub <= 4'd0; gcol <= 4'd0;
+        end else if (pix_x == 10'd269) begin
+            in_col <= 1'b1; xsub <= 4'd0; gcol <= 4'd0;
+        end else if (in_col) begin
+            if (xsub == 4'd9) begin
+                xsub <= 4'd0;
+                gcol <= gcol + 4'd1;
+                if (gcol == 4'd9) in_col <= 1'b0;
+            end else xsub <= xsub + 4'd1;
+        end
+    end
 
-    wire [1:0] bg_r = video_active ? rgb[5:4] : 2'b00;
-    wire [1:0] bg_g = video_active ? rgb[3:2] : 2'b00;
-    wire [1:0] bg_b = video_active ? rgb[1:0] : 2'b00;
+    reg       in_row;               // line is inside the 20 rows
+    reg [3:0] ysub;
+    reg [4:0] row;                  // which grid row is at the head of the chain
+    reg       busy;                 // fast update pass in progress
+    reg       init;                 // grid not cleared since reset
+    wire      need_pass;
+    reg  row_step;                  // registered because it drives all 200 cells
+    always @(posedge clk) row_step <= pre_end && in_row && (ysub == 4'd9) && rst_n;
+    wire shift      = busy | row_step;
+    wire last_row   = (row == 5'd19);
+    always @(posedge clk) begin
+        if (~rst_n) begin
+            in_row <= 1'b0; ysub <= 4'd0; row <= 5'd0; busy <= 1'b1; init <= 1'b1;
+        end else begin
+            if (line_end) begin
+                if (pix_y == 10'd239) in_row <= 1'b1;
+                if (in_row) ysub <= (ysub == 4'd9) ? 4'd0 : ysub + 4'd1;
+                if (row_step && last_row) in_row <= 1'b0;
+                if (pix_y == 10'd480) busy <= need_pass;
+            end
+            if (shift) row <= last_row ? 5'd0 : row + 5'd1;
+            if (busy && last_row) begin busy <= 1'b0; init <= 1'b0; end
+        end
+    end
 
-// ----------------------------------------------------------------- geometry
-
-    localparam [9:0] BOX_W = 10'd10;
-    localparam [9:0] BOX_H = 10'd10;
-
-    // white playfield.
-    wire in_box = (pix_x >= 10'd20) && (pix_x < 10'd620) &&
-                  (pix_y >= 10'd20) && (pix_y < 10'd460);
-
-    // black well: the outer edge, and the inner area the blocks live in.
-    wire in_box3      = (pix_x >= 10'd266) && (pix_x < 10'd374) &&
-                        (pix_y >= 10'd36)  && (pix_y < 10'd444);
-    wire in_box3inner = (pix_x >= 10'd270) && (pix_x < 10'd370) &&
-                        (pix_y >= 10'd40)  && (pix_y < 10'd440);
-
-    localparam [9:0] WELL_X0   = 10'd270;                // left edge of the well
-    localparam [9:0] WELL_X1   = WELL_X0 + 10'd100;      // 370, right edge
-    localparam [9:0] WELL_Y0   = 10'd40;                 // top of the well
-    localparam [9:0] FIELD_Y0  = WELL_Y0 + 10'd200;      // 240, top of the 10 x 20 field
-    localparam [9:0] FIELD_Y1  = FIELD_Y0 + 10'd200;     // 440, bottom of the field
-    localparam [3:0] SPAWN_COL = 4'd5;                   // column a new block appears in
-
-    // Pixels per movement step.
-    localparam [9:0] StepX  = 10'd10;
-    localparam [9:0] StepY  = 10'd2;
-    localparam [9:0] Step2Y = 10'd5;
-
-//falling block state
-
-    reg [9:0] box_x;    //tracking from top left
-    reg [9:0] box_y;
-
-    reg left_q;
-    reg right_q;
+// ----------------------------------------------------------------- falling block
+    reg [8:0] box_y;
+    reg [3:0] fcol;
+    reg       left_q, right_q;
     wire left_press  = move_left  & ~left_q;
     wire right_press = move_right & ~right_q;
 
-    reg [9:0] grid [0:19];      // the playing field
-    integer i;
+    reg [199:0] chain;              // [9:0] is the head row
+    reg [9:0]   prev;               // row that was at the head one step ago
+    wire [9:0] head = chain[9:0];
+    wire [9:0] nxt  = chain[19:10];
 
-    // block position expressed as a (column, row) cell index.
-    wire [9:0] fcol_w      = (box_x - WELL_X0) / 10'd10;
-    wire       above_field = (box_y < FIELD_Y0);
-    wire [9:0] field_dy    = above_field ? 10'd0 : (box_y - FIELD_Y0);
-    wire [9:0] frow_w      = field_dy / 10'd10;
+    wire [9:0] dy       = pix_y - {1'b0, box_y};
+    wire       in_fall  = in_col && (gcol == fcol) && (dy < 10'd10);
 
-    // The cell index is registered.  box_x and box_y change at most once per
-    // frame, so these settle long before the next frame_tick and the picture is
-    // unchanged, but the /10 divide and the 200:1 grid read it feeds now occupy
-    // separate clock periods instead of sitting in series on one path.
-    reg [3:0] fcol;                     // 0..9
-    reg [4:0] frow;                     // 0..19
+    // facts gathered while the frame is drawn, used at the end of the frame
+    reg       above, below_occ, left_occ, right_occ, spawn_free, any_full;
+    reg [4:0] frow, clr_row;
+    wire [9:0] fsel = 10'd1 << fcol;
     always @(posedge clk) begin
         if (~rst_n) begin
-            fcol <= 4'd0;
-            frow <= 5'd0;
+            above <= 1'b1; below_occ <= 1'b0; left_occ <= 1'b0; right_occ <= 1'b0;
+            spawn_free <= 1'b1; any_full <= 1'b0; frow <= 5'd0; clr_row <= 5'd0;
         end else begin
-            fcol <= fcol_w[3:0];
-            frow <= frow_w[4:0];
-        end
-    end
-
-    wire [4:0] next_row  = (frow == 5'd19) ? frow : (frow + 5'd1);
-    wire [3:0] left_col  = (fcol == 4'd0)  ? fcol : (fcol - 4'd1);
-    wire [3:0] right_col = (fcol == 4'd9)  ? fcol : (fcol + 4'd1);
-
-    wire can_fall   = (box_y < 10'd430) && (above_field || ~grid[next_row][fcol]);
-    wire can_left   = (fcol != 4'd0) && ~grid[frow][left_col];
-    wire can_right  = (fcol != 4'd9) && ~grid[frow][right_col];
-    wire spawn_free = ~grid[5'd0][SPAWN_COL];
-    wire landed     = ~can_fall;
-
-    // the falling block, drawn as a coloured square.
-    wire in_box2 = (pix_x >= box_x) && (pix_x < box_x + BOX_W) &&
-                   (pix_y >= box_y) && (pix_y < box_y + BOX_H);
-
-// ------------------------------------ on-screen cell lookup (registered)
-
-    // Index of the cell covering the pixel one to the right of the current one.
-    // Registering this makes it the index of the current pixel on the next clock
-    // edge, so the picture is unchanged and no divide is left in series with the
-    // grid read.
-    wire [9:0] next_x      = pix_x + 10'd1;
-    wire       next_in_col = (next_x >= WELL_X0) && (next_x < WELL_X1);
-    wire [9:0] gcol_next   = next_in_col ? ((next_x - WELL_X0) / 10'd10) : 10'd0;
-
-    // the row does not change along a line, so a plain register is exact here.
-    wire       in_row   = (pix_y >= FIELD_Y0) && (pix_y < FIELD_Y1);
-    wire [9:0] grow_now = in_row ? ((pix_y - FIELD_Y0) / 10'd10) : 10'd0;
-
-    reg [3:0] gcol_q;
-    reg [4:0] grow_q;
-    always @(posedge clk) begin
-        if (~rst_n) begin
-            gcol_q <= 4'd0;
-            grow_q <= 5'd0;
-        end else begin
-            gcol_q <= gcol_next[3:0];
-            grow_q <= grow_now[4:0];
-        end
-    end
-
-    wire in_col       = (pix_x >= WELL_X0) && (pix_x < WELL_X1);
-    wire in_field     = in_col && in_row;
-    wire cell_settled = grid[grow_q][gcol_q];
-    wire cell_on      = in_box2 | (in_field && cell_settled);
-
-// ------------------------------------------------------------ pixel colours
-
-    // black well border, then a settled cell, then the falling block, then the
-    // white playfield, then the scrolling background.
-    wire [1:0] R = (in_box3 && ~in_box3inner) ? 2'b00 : cell_on ? 2'b11 : in_box ? 2'b11 : bg_r;
-    wire [1:0] G = (in_box3 && ~in_box3inner) ? 2'b00 : cell_on ? 2'b00 : in_box ? 2'b11 : bg_g;
-    wire [1:0] B = (in_box3 && ~in_box3inner) ? 2'b00 : cell_on ? 2'b00 : in_box ? 2'b11 : bg_b;
-
-    assign uo_out  = {hsync, B[0], G[0], R[0], vsync, B[1], G[1], R[1]};
-    assign uio_out = 8'h00;
-    assign uio_oe  = 8'h00;
-
-//always block for vertical movement
-
-    always @(posedge clk) begin
-        if (!rst_n) begin
-            box_y <= WELL_Y0;
-            for (i = 0; i < 20; i = i + 1) grid[i] = 10'd0;
-        end else if (frame_tick) begin
-            if (any_full) begin
-                for (i = 19; i >= 0; i = i - 1)
-                    if (i >= 1 && i <= {27'd0, clr_row})
-                        grid[i] = grid[i-1];
-                grid[0] = 10'd0;                       // new top row is empty
-            end else if (can_fall) begin
-                box_y <= box_y + (move_downfast ? Step2Y : StepY);
-            end else if (spawn_free) begin
-                grid[frow][fcol] = 1'b1;               // lock this block
-                box_y <= WELL_Y0;                      // respawn at the top
-            end else begin
-                for (i = 0; i < 20; i = i + 1) grid[i] = 10'd0;
-                box_y <= WELL_Y0;
+            if (line_end && dy == 10'd0) begin
+                above     <= ~in_row;
+                frow      <= row;
+                // above the field the cell underneath is in row 0, which is at the head
+                below_occ <= |((in_row ? nxt : (GAME_FIX != 0) ? head : 10'd0) & fsel);
+                left_occ  <= in_row & |(head & {1'b0, fsel[9:1]});
+                right_occ <= in_row & |(head & {fsel[8:0], 1'b0});
             end
+            if (row_step && row == 5'd0) spawn_free <= ~head[5];
+            if (row_step && (&head)) begin any_full <= 1'b1; clr_row <= row; end
+            else if (frame_tick) any_full <= 1'b0;
         end
     end
+    // a step is at most 5 pixels, so every block enters row 0 from 235..239
+    wire free_fall = above && ((GAME_FIX == 0) || (box_y < 9'd235));
+    wire can_fall  = (box_y < 9'd430) && (free_fall || ~below_occ);
+    wire landed    = ~can_fall;
+    assign need_pass = any_full | landed;
 
-//always block for horizontal movement
+    // what is written back at the tail as each row leaves the head
+    // game over: the spawn cell is taken, or the block cannot enter the field
+    wire wipe = init | (~any_full & (~spawn_free | ((GAME_FIX != 0) & above)));
+    reg [9:0] tail;
+    always @(*) begin
+        if (~busy)         tail = head;
+        else if (wipe)     tail = 10'd0;
+        else if (any_full) tail = (row == 5'd0)    ? 10'd0 :
+                                  (row <= clr_row) ? prev  : head;
+        else               tail = (row == frow) ? (head | fsel) : head;
+    end
+    always @(posedge clk) if (shift) begin
+        chain <= {tail, chain[199:10]};
+        prev  <= head;
+    end
+
+    wire go_left  = left_press  && (fcol != 4'd0) && !(GAME_FIX != 0 && left_occ);
+    wire go_right = right_press && (fcol != 4'd9) && !(GAME_FIX != 0 && right_occ);
+    // a sideways step takes the whole frame, so the row that was checked is the row it lands in
+    wire hold = (GAME_FIX != 0) && (go_left | go_right);
 
     always @(posedge clk) begin
-        if (!rst_n) begin
-            box_x <= 10'd320;
+        if (~rst_n)
+            box_y <= 9'd40;
+        else if (frame_tick && ~any_full)
+            box_y <= ~can_fall ? 9'd40 :
+                     hold      ? box_y : box_y + (move_downfast ? 9'd5 : 9'd2);
+    end
+
+    always @(posedge clk) begin
+        if (~rst_n) begin
+            fcol <= 4'd5; left_q <= 1'b0; right_q <= 1'b0;
         end else if (frame_tick) begin
             left_q  <= move_left;
             right_q <= move_right;
-            if (landed)                              box_x <= 10'd320;
-            if (left_press && box_x > 10'd270)       box_x <= box_x - StepX;
-            else if (right_press && box_x < 10'd360) box_x <= box_x + StepX;
+            if (landed && (GAME_FIX != 0)) fcol <= 4'd5;
+            else if (go_left)              fcol <= fcol - 4'd1;
+            else if (go_right)             fcol <= fcol + 4'd1;
+            else if (landed)               fcol <= 4'd5;
         end
     end
 
-//row detection
+// ------------------------------------------------------------------ picture
+    wire [7:0] ramp = pix_x[7:0] + pix_y[7:0] + frame;
+    wire [5:0] rgb  = {ramp[7:6], ramp[5:4], ~ramp[7:6]} ^ {6{ui_in[7]}};
+    wire [5:0] bg   = video_active ? rgb : 6'd0;
 
-    wire [19:0] full;
-    genvar r;
-    generate for (r = 0; r < 20; r = r + 1)
-        assign full[r] = &grid[r];
-    endgenerate
+    wire in_box  = (pix_x >= 10'd20)  && (pix_x < 10'd620) && (pix_y >= 10'd20) && (pix_y < 10'd460);
+    wire in_well = (pix_x >= 10'd266) && (pix_x < 10'd374) && (pix_y >= 10'd36) && (pix_y < 10'd444);
+    wire in_wi   = in_col && (pix_y >= 10'd40) && (pix_y < 10'd440);
+    wire settled = in_col && in_row && |(head & (10'd1 << gcol));
 
-    reg [4:0] clr_row;
-    reg       any_full;
-    integer   rr;
-    always @(*) begin
-        clr_row  = 5'd0;
-        any_full = 1'b0;
-        for (rr = 0; rr <= 19; rr = rr + 1)
-            if (full[rr]) begin clr_row = rr[4:0]; any_full = 1'b1; end
+    reg [5:0] px;                   // {R, G, B}, registered: no glitches at the pins
+    always @(posedge clk) begin
+        if (~rst_n)                 px <= 6'd0;
+        else if (in_well && ~in_wi) px <= 6'd0;
+        else if (in_fall | settled) px <= 6'b110000;
+        else if (in_box)            px <= 6'b111111;
+        else                        px <= bg;
     end
 
-    //ai did this
-    wire _unused_ok  = &{ena, ui_in, uio_in, can_left, can_right, 1'b0};
-    wire _unused2_ok = &{ramp[3:0], fcol_w[9:4], frow_w[9:5],
-                         gcol_next[9:4], grow_now[9:5], 1'b0};
+    assign uo_out  = {hsync, px[0], px[2], px[4], vsync, px[1], px[3], px[5]};
+    assign uio_out = 8'h00;
+    assign uio_oe  = 8'h00;
 
+    wire _unused_ok = &{ena, ui_in[6:3], uio_in, ramp[3:0], 1'b0};
 endmodule
