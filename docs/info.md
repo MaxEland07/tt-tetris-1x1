@@ -4,7 +4,7 @@ The background was already there so I decided to keep it, so I dont know how it 
 
 ### 1x1 version
 
-This repository is a rewrite of George's game that fits in one tile instead of two. The grid is a 20-row shift register that rotates in step with the raster, so only the row being drawn has to be read. When a block lands, or a row is full, one 20-clock rotation in the vertical blanking updates the grid.
+This repository is a rewrite of [George's original game](https://github.com/Trynnagetmyxboxback/tt-tetris-attempt) that fits in one tile instead of two. The grid is a 20-row shift register that rotates in step with the raster, so only the row being drawn has to be read. When a block lands, or a row is full, one 20-clock rotation in the vertical blanking updates the grid.
 
 Differences from the original: a block cannot enter a settled cell (from the side or from above; being unable to enter the field is game over), it does not drop on the frame it steps sideways, a new block always starts in column 5, the buttons are synchronised, and the colour outputs are registered.
 
